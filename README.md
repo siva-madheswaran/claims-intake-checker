@@ -4,7 +4,8 @@ Intake checks for health claims files. The tool loads a payer's claims
 extract into DuckDB, runs completeness, conformance, and plausibility
 checks, and shows the results in a Streamlit app with sample failing rows.
 It also links the same person across two payer files with Splink and
-measures the links against known true IDs.
+measures the links against known true IDs, keeps the final version of
+adjusted and voided claims, and groups diagnoses into CCS categories.
 
 ![Intake checks on the broken test file](docs/layer1.png)
 
@@ -20,6 +21,10 @@ them into `data/raw/`:
 - 2008 Beneficiary Summary File
 - 2008 to 2010 Inpatient Claims
 - 2008 to 2010 Outpatient Claims
+
+For diagnosis grouping, download the Single Level CCS file for ICD-9-CM
+from the HCUP Clinical Classifications Software page and unzip it into
+`data/ccs/`.
 
 The `data/` folder is not committed.
 
@@ -39,6 +44,9 @@ python src/verify_broken.py   # confirm the checks find every defect
 python src/make_payers.py     # build two synthetic payer files
 python src/match.py           # train Splink and score candidate pairs
 python src/evaluate_matching.py  # precision, recall, and the chart
+python src/make_versions.py   # simulate adjusted and voided claim versions
+python src/final_versions.py  # keep the final version of each claim
+python src/group_dx.py        # group first diagnoses into CCS categories
 streamlit run app.py
 ```
 
@@ -184,6 +192,63 @@ Noise was added to the 12,000 shared B records at fixed counts:
   dates gave credit to a coincidence. Every level that catches an error
   can also reward a look-alike.
 
+## Versioning and grouping
+
+### Claim versions
+
+DE-SynPUF has one version of every claim, so `make_versions.py`
+simulates the changes a payer sends later. With a fixed seed, 5% of
+claims get an adjusted version with a new payment, and 1% get a void.
+Each change applies to every segment of the claim and is processed 30
+to 120 days after the original.
+
+`final_versions.py` keeps the latest version of each claim line and then
+drops voids. The order matters: filtering voids first would make a voided
+claim's original look like its latest version and bring it back. The
+result is checked against an answer key worked out separately from the
+raw file, without version numbers or dates.
+
+| | Inpatient | Outpatient |
+|---|---|---|
+| Adjusted claims | 3,335 | 38,977 |
+| Voided claims | 667 | 7,795 |
+| Paid, summing every version | $676,976,431 | $238,059,350 |
+| Paid, final versions | $632,567,621 | $222,092,680 |
+| Matches the answer key | Yes | Yes |
+
+Summing every version would overstate inpatient payments by $44.4M (7%).
+
+### Diagnosis grouping
+
+`group_dx.py` maps each claim's first diagnosis to a category in HCUP's
+Clinical Classifications Software (CCS) for ICD-9-CM. HCUP's ICD-9 tools
+are for discharges before October 2015, which fits these 2008 to 2010
+claims. Grouping runs on the final versions, so voided claims are gone
+and adjusted claims use their latest payment.
+
+Grouper coverage is reported as a check of its own, in the same format as
+the intake checks:
+
+| Claim type | First diagnoses | Not in CCS | Threshold | Result |
+|---|---|---|---|---|
+| Inpatient | 66,011 | 0 | 0.05% | PASS |
+| Outpatient | 771,719 | 19 (`OTHER`) | 0.05% | PASS |
+
+Ranking by claim count and by payment tells different stories:
+
+- **Inpatient:** congestive heart failure has the most claims (3,165),
+  but septicemia has the most payment ($38.3M, 6.1%).
+- **Outpatient:** essential hypertension has the most claims (37,494)
+  but only 1.4% of payment. Chronic kidney disease, mostly dialysis,
+  takes 21.6% of all outpatient payment from 3% of claims.
+
+### What the data showed
+
+- Segment 2 rows carry their own payment, so a claim's total is the sum
+  of its segments, and an adjustment must version every segment.
+- 278 outpatient claims have a segment 2 row but no header row, so they
+  have no service dates or diagnosis.
+
 ## Limitations
 
 - Thresholds come from one clean sample. On real data, they should come
@@ -196,3 +261,8 @@ Noise was added to the 12,000 shared B records at fixed counts:
   share one. Real ZIPs cluster, which makes ZIP agreement weaker evidence.
 - Precision and recall here rely on hidden true IDs. On real data the
   review queue and a sample of audited links would play that role.
+- Claim versions are simulated. Real feeds carry adjustment and void
+  indicators and original claim references, which the final-version
+  logic would use in place of the simulated version number.
+- Current claims use ICD-10-CM, which CCS doesn't cover. The same join
+  would use HCUP's CCSR.

@@ -1,8 +1,16 @@
+import json
+import sys
+
 import duckdb
 import pandas as pd
 import streamlit as st
+
+sys.path.append("src")
+
 from src.checks import DB, run_all
 from src.evaluate_matching import AUTO_MATCH, REJECT_BELOW, label_pairs
+from src.final_versions import MANIFEST as VERSIONS_MANIFEST, totals
+from src.group_dx import coverage_check, top_categories
 
 
 TABLES = {
@@ -27,7 +35,8 @@ st.caption("All data is synthetic (CMS DE-SynPUF Sample 1). "
            "No real patient information is used.")
 
 
-tabs = st.tabs(["1. Intake checks", "2. Person matching"])
+tabs = st.tabs(["1. Intake checks", "2. Person matching",
+               "3. Versioning and grouping"])
 with tabs[0]:
     available = existing_tables()
     options = {label: t for label, t in TABLES.items() if t in available}
@@ -135,4 +144,65 @@ with tabs[1]:
     st.caption("w_ columns are match weights per field: positive pushes toward a "
                "match, negative away. They add up, with a fixed starting weight of "
                "about -15, to each pair's total match weight.")
+
+@st.cache_data
+def versioning_summary():
+    with open(VERSIONS_MANIFEST) as f:
+        manifest = json.load(f)
+    rows = []
+    with duckdb.connect(DB, read_only=True) as con:
+        for kind in ["inpatient", "outpatient"]:
+            _, v_claims, v_paid = totals(con, f"{kind}_versions")
+            _, f_claims, f_paid = totals(con, f"{kind}_final")
+            m = manifest[kind]
+            rows.append({
+                "claim type": kind,
+                "adjusted": m["adjusted_claims"],
+                "voided": m["voided_claims"],
+                "claims, all versions": v_claims,
+                "claims, final": f_claims,
+                "paid, all versions": float(v_paid),
+                "paid, final": float(f_paid),
+                "matches manifest": (
+                    f_claims == m["expected_claims_final"]
+                    and round(float(f_paid), 2) == round(m["expected_paid_final"], 2)),
+            })
+    return pd.DataFrame(rows)
+
+
+@st.cache_data
+def grouping_summary(kind, order_by):
+    with duckdb.connect(DB, read_only=True) as con:
+        return coverage_check(con, kind), top_categories(con, kind, order_by)
+
+
+with tabs[2]:
+    if "claims_grouped" not in existing_tables():
+        st.info("Run make_versions.py, final_versions.py and group_dx.py first.")
+    else:
+        st.subheader("Claim versions")
+        money = st.column_config.NumberColumn(format="dollar")
+        st.dataframe(versioning_summary(), hide_index=True, width="stretch",
+                     column_config={"paid, all versions": money,
+                                    "paid, final": money})
+        st.caption("Each claim keeps only its latest version, and voided claims "
+                   "are dropped. Summing every version would count adjusted "
+                   "claims twice and keep voided ones.")
+
+        st.subheader("Diagnosis groups (CCS)")
+        c1, c2 = st.columns(2)
+        kind = c1.radio("Claim type", ["inpatient", "outpatient"], horizontal=True)
+        order_by = c2.radio("Rank by", ["claims", "total_paid"], horizontal=True,
+                            format_func=lambda x: x.replace("_", " "))
+        cov, top = grouping_summary(kind, order_by)
+        st.caption(f"Grouper coverage: {cov['rows_failed']:,} of "
+                   f"{cov['rows_checked']:,} first diagnoses have no CCS category "
+                   f"({cov['fail_rate']:.4%}). {cov['status']}")
+        st.dataframe(top, hide_index=True, width="stretch", column_config={
+            "ccs_label": st.column_config.TextColumn("category"),
+            "total_paid": money,
+            "pct_paid": st.column_config.ProgressColumn(
+                "share of paid", format="%.1f%%", min_value=0,
+                max_value=float(top["pct_paid"].max())),
+        })
 
