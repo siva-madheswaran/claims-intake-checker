@@ -2,6 +2,7 @@ import duckdb
 import pandas as pd
 import streamlit as st
 from src.checks import DB, run_all
+from src.evaluate_matching import AUTO_MATCH, REJECT_BELOW, label_pairs
 
 
 TABLES = {
@@ -26,7 +27,7 @@ st.caption("All data is synthetic (CMS DE-SynPUF Sample 1). "
            "No real patient information is used.")
 
 
-tabs = st.tabs(["1. Intake checks"])
+tabs = st.tabs(["1. Intake checks", "2. Person matching"])
 with tabs[0]:
     available = existing_tables()
     options = {label: t for label, t in TABLES.items() if t in available}
@@ -65,4 +66,73 @@ with tabs[0]:
                     st.markdown(f"**{r['check']}**: {r['rows_failed']:,} rows failed")
                     st.dataframe(sample, hide_index=True)
 
-                    
+
+with tabs[1]:
+    if "match_predictions" not in existing_tables():
+        st.info("Run make_payers.py, match.py and evaluate_matching.py first.")
+        st.stop()
+
+    reject, auto = st.slider("Reject below / auto-match from (match probability)",
+                             0.01, 1.0, (REJECT_BELOW, AUTO_MATCH), step=0.01)
+
+    with duckdb.connect(DB, read_only=True) as con:
+        total, found = label_pairs(con)
+        tp, fp, review, review_true = con.execute("""
+            SELECT
+              COUNT(*) FILTER (WHERE match_probability >= $auto AND is_match),
+              COUNT(*) FILTER (WHERE match_probability >= $auto AND NOT is_match),
+              COUNT(*) FILTER (WHERE match_probability >= $reject
+                                 AND match_probability < $auto),
+              COUNT(*) FILTER (WHERE match_probability >= $reject
+                                 AND match_probability < $auto AND is_match)
+            FROM labelled
+        """, {"auto": auto, "reject": reject}).fetchone()
+
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Auto-matched pairs", f"{tp + fp:,}")
+    c2.metric("False merges", fp)
+    c3.metric("Precision", f"{tp / (tp + fp):.2%}" if tp + fp else "n/a")
+    c4.metric("Recall", f"{tp / total:.2%}")
+    c5.metric("Review queue", f"{review:,}")
+    st.caption(f"{total:,} people are in both payer files. Blocking never compared "
+               f"{total - found} of them. The review queue holds {review_true} true "
+               f"and {review - review_true} false pairs. These scores use the hidden "
+               "true IDs, which exist only because the data is synthetic.")
+
+    band = st.radio("Show sample pairs from",
+                    ["Review queue", "Auto-matched", "Rejected"], horizontal=True)
+    band_sql, params = {
+        "Review queue": ("l.match_probability >= $reject "
+                         "AND l.match_probability < $auto",
+                         {"reject": reject, "auto": auto}),
+        "Auto-matched": ("l.match_probability >= $auto", {"auto": auto}),
+        "Rejected": ("l.match_probability < $reject", {"reject": reject}),
+    }[band]
+
+    with duckdb.connect(DB, read_only=True) as con:
+        label_pairs(con)
+        sample = con.execute(f"""
+            SELECT
+              ROUND(m.match_probability, 3) AS probability,
+              concat_ws(' ', m.first_name_l, m.last_name_l, m.dob_l,
+                        m.zip_l, m.sex_l) AS payer_a,
+              concat_ws(' ', m.first_name_r, m.last_name_r, m.dob_r,
+                        m.zip_r, m.sex_r) AS payer_b,
+              ROUND(m.mw_first_name + m.mw_tf_adj_first_name, 1) AS w_first,
+              ROUND(m.mw_last_name + m.mw_tf_adj_last_name, 1) AS w_last,
+              ROUND(m.mw_dob, 1) AS w_dob,
+              ROUND(m.mw_zip, 1) AS w_zip,
+              ROUND(m.mw_sex, 1) AS w_sex,
+              l.is_match AS true_match
+            FROM labelled AS l
+            JOIN match_predictions AS m USING (unique_id_l, unique_id_r)
+            WHERE {band_sql}
+            ORDER BY hash(l.unique_id_l || l.unique_id_r)
+            LIMIT 10
+        """, params).df()
+
+    st.dataframe(sample, hide_index=True, width="stretch")
+    st.caption("w_ columns are match weights per field: positive pushes toward a "
+               "match, negative away. They add up, with a fixed starting weight of "
+               "about -15, to each pair's total match weight.")
+
