@@ -4,6 +4,8 @@ Intake checks for health claims files. The tool loads a payer's claims
 extract into DuckDB, runs completeness, conformance, and plausibility
 checks, and shows the results in a Streamlit app with sample failing rows.
 
+![Intake checks on the broken test file](docs/layer1.png)
+
 **All data in this project is synthetic.** It uses the CMS 2008 to 2010
 Data Entrepreneurs' Synthetic Public Use File (DE-SynPUF), Sample 1.
 No real patient information is included.
