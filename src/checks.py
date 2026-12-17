@@ -26,14 +26,16 @@ def bad_date(col):
             f"OR TRY_STRPTIME(TRIM({col}), '%Y%m%d') IS NULL)")
 
 
-def make_result(name, objective, table, total, failed, threshold):
+def make_result(name, objective, table, total, failed, threshold, sample_sql):
     rate = failed / total if total else 0.0
     return {
         "check": name, "objective": objective, "table": table,
         "rows_checked": total, "rows_failed": failed,
         "fail_rate": round(rate, 5), "threshold": threshold,
         "status": "PASS" if rate <= threshold else "FAIL",
+        "sample_sql": sample_sql,
     }
+
 
 def run_check(con, name, objective, table, fail_sql, threshold, scope_sql="TRUE"):
     total = con.execute(
@@ -41,7 +43,8 @@ def run_check(con, name, objective, table, fail_sql, threshold, scope_sql="TRUE"
     failed = con.execute(
         f"SELECT COUNT(*) FROM {table} AS t WHERE ({scope_sql}) AND ({fail_sql})"
     ).fetchone()[0]
-    return make_result(name, objective, table, total, failed, threshold)
+    sample_sql = f"SELECT * FROM {table} AS t WHERE ({scope_sql}) AND ({fail_sql})"
+    return make_result(name, objective, table, total, failed, threshold, sample_sql)
 
 
 def check_duplicates(con, table, threshold):
@@ -51,8 +54,11 @@ def check_duplicates(con, table, threshold):
             SELECT COUNT(*) AS n FROM {table}
             GROUP BY CLM_ID, SEGMENT HAVING COUNT(*) > 1)
     """).fetchone()[0]
+    sample_sql = (f"SELECT * FROM {table} "
+                  "QUALIFY COUNT(*) OVER (PARTITION BY CLM_ID, SEGMENT) > 1 "
+                  "ORDER BY CLM_ID, SEGMENT")
     return make_result("duplicate claim lines", "plausibility", table,
-                       total, int(extra), threshold)
+                       total, int(extra), threshold, sample_sql)
 
 
 def run_all(con, table):
@@ -91,8 +97,10 @@ def main():
                + run_all(con, "raw_outpatient"))
     con.close()
     df = pd.DataFrame(results)
-    print(df.drop(columns=["objective"]).to_string(index=False))
+    print(df.drop(columns=["objective", "sample_sql"]).to_string(index=False))
 
 
 if __name__ == "__main__":
     main()
+
+    
