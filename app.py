@@ -1,8 +1,10 @@
 import json
 import sys
+from datetime import datetime
 
 import duckdb
 import pandas as pd
+import requests
 import streamlit as st
 
 sys.path.append("src")
@@ -11,6 +13,8 @@ from src.checks import DB, run_all
 from src.evaluate_matching import AUTO_MATCH, REJECT_BELOW, label_pairs
 from src.final_versions import MANIFEST as VERSIONS_MANIFEST, totals
 from src.group_dx import coverage_check, top_categories
+from src.report import (FILES as REPORT_FILES, MODEL, REPORT_DIR, ask_model,
+                        build_payloads, choose_prompt, unsupported_numbers)
 
 
 TABLES = {
@@ -36,7 +40,7 @@ st.caption("All data is synthetic (CMS DE-SynPUF Sample 1). "
 
 
 tabs = st.tabs(["1. Intake checks", "2. Person matching",
-               "3. Versioning and grouping"])
+               "3. Versioning and grouping", "4. AI quality report"])
 with tabs[0]:
     available = existing_tables()
     options = {label: t for label, t in TABLES.items() if t in available}
@@ -206,3 +210,63 @@ with tabs[2]:
                 max_value=float(top["pct_paid"].max())),
         })
 
+
+APPROVALS = REPORT_DIR / "approvals.jsonl"
+
+with tabs[3]:
+    st.caption(f"A local model ({MODEL} through Ollama) drafts the report from "
+               "aggregate results only. It never sees member-level rows, and "
+               "nothing is sent automatically.")
+    files = {label: t for label, t in TABLES.items() if t in REPORT_FILES}
+    c1, c2 = st.columns(2)
+    table = files[c1.selectbox("Claims file", list(files), key="report_file")]
+    kind = c2.radio("Draft", ["payer_letter", "internal_summary"], horizontal=True,
+                    format_func=lambda k: k.replace("_", " "))
+    slot = f"{table}:{kind}"
+
+    if st.button("Generate draft", type="primary"):
+        with duckdb.connect(DB, read_only=True) as con:
+            payload = build_payloads(con, table)[kind]
+        try:
+            with st.spinner(f"{MODEL} is writing the draft..."):
+                draft = ask_model(choose_prompt(kind, payload), payload)
+        except requests.ConnectionError:
+            st.error("Ollama is not running. Start it and try again.")
+        else:
+            st.session_state[slot] = {"payload": payload, "draft": draft}
+            st.session_state[f"text:{slot}"] = draft
+
+    saved = st.session_state.get(slot)
+    if saved:
+        with st.expander("What the model saw"):
+            st.json(saved["payload"])
+        editing = st.toggle("Edit draft", key=f"edit:{slot}")
+        text = st.text_area("Draft", key=f"text:{slot}", height=320,
+                            disabled=not editing)
+        problems = unsupported_numbers(text, saved["payload"])
+        if problems:
+            st.error("Numbers not found in the summary data: "
+                     + ", ".join(problems) + ". Edit the draft before approving.")
+        else:
+            st.success("Every number in the draft matches the summary data.")
+
+        if st.button("Approve", disabled=bool(problems)):
+            record = {
+                "approved_at": datetime.now().isoformat(timespec="seconds"),
+                "file": table,
+                "draft_type": kind,
+                "model": MODEL,
+                "edited": text != saved["draft"],
+                "text": text,
+            }
+            REPORT_DIR.mkdir(parents=True, exist_ok=True)
+            with open(APPROVALS, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record) + "\n")
+            st.success(f"Approved and logged at {record['approved_at']}. "
+                       "Nothing was sent.")
+
+    if APPROVALS.exists():
+        st.subheader("Approval log")
+        log = pd.read_json(APPROVALS, lines=True)
+        st.dataframe(log[["approved_at", "file", "draft_type", "edited"]].tail(10),
+                     hide_index=True, width="stretch")

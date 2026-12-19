@@ -6,6 +6,9 @@ checks, and shows the results in a Streamlit app with sample failing rows.
 It also links the same person across two payer files with Splink and
 measures the links against known true IDs, keeps the final version of
 adjusted and voided claims, and groups diagnoses into CCS categories.
+Finally, a local language model drafts a quality report from aggregate
+results, every number in the draft is checked against the data, and a
+person approves it before anything is used.
 
 ![Intake checks on the broken test file](docs/layer1.png)
 
@@ -30,7 +33,9 @@ The `data/` folder is not committed.
 
 ## How to run
 
-Requires Python 3.11 or newer.
+Requires Python 3.11 or newer. The AI report also needs
+[Ollama](https://ollama.com) running locally with the model pulled:
+`ollama pull llama3.1:8b`.
 
 ```
 python -m venv .venv
@@ -47,6 +52,7 @@ python src/evaluate_matching.py  # precision, recall, and the chart
 python src/make_versions.py   # simulate adjusted and voided claim versions
 python src/final_versions.py  # keep the final version of each claim
 python src/group_dx.py        # group first diagnoses into CCS categories
+python src/report.py          # draft reports with the local model
 streamlit run app.py
 ```
 
@@ -249,12 +255,64 @@ Ranking by claim count and by payment tells different stories:
 - 278 outpatient claims have a segment 2 row but no header row, so they
   have no service dates or diagnosis.
 
+## AI quality report
+
+`report.py` turns the pipeline's results into two drafts for each claims
+file: a feedback letter to the payer that submitted it, and an internal
+summary for the data team. A local model, Llama 3.1 8B running through
+Ollama, writes the drafts. The app's fourth tab lets a person read, edit,
+and approve each one.
+
+### Privacy design
+
+- **The model sees aggregates only:** check names, counts, rates,
+  thresholds, statuses, and monthly totals. It never sees member IDs,
+  names, birth dates, or claim rows.
+- **Fields are chosen, not filtered.** Every payload is built from an
+  explicit list of fields, so a field added later can't reach the model
+  by accident.
+- **Each draft gets only what it needs.** The payer letter sees results
+  for its own file. Only the internal summary adds pipeline context
+  (matching, versions, grouping).
+- **Nothing leaves the machine.** The model runs on `localhost`, and the
+  exact JSON sent to it is saved next to each draft for audit.
+- **Nothing is sent automatically.** Approval writes a timestamped line
+  to `data/reports/approvals.jsonl`, recording whether a person edited
+  the draft.
+
+### Monthly volume check
+
+The report adds a check the intake layer didn't have. It flags a month
+whose header-claim count is below 40% or above 180% of the median of the
+three months before it. On the clean files, months range from 45% to 152%
+of that median, so the check never fires there. In the broken copy,
+March 2009 has 0 claims against a median of 2,336 and is flagged.
+
+### Checking every number
+
+A script pulls every number out of each draft and matches it against the
+payload. An approved draft can't contain a number the data doesn't
+support: the Approve button stays disabled until every number checks out.
+
+Testing it against real drafts from the model shaped the design:
+
+| What happened | What changed |
+|---|---|
+| The model wrote 33,335 adjusted claims (true: 3,335) and 6,667 voided (true: 667). | The check caught both. |
+| The model wrote a 0.05% threshold as "0.0005%", and the first version of the check passed it because 0.0005 was in the data as a fraction. | Rates now go to the model as ready-made percentage strings, and the check matches a "%" number only against percentages. |
+| The model wrote "66,705 claims were adjusted to 3,335" (66,705 were received). Every number was real; the sentence was false. | Fields were renamed (`claims_received`, `claims_adjusted`), and a person still approves every draft. |
+| The clean file's letter said it was accepted and then asked for a resubmission. | The code now decides which letter to write and gives the model a separate "accepted" prompt. |
+
+The lesson: the number check proves every number came from the data,
+not that every sentence is true. So all arithmetic and decisions happen
+in code, the model only does the wording, and a person reviews the result.
+
 ## Limitations
 
 - Thresholds come from one clean sample. On real data, they should come
   from each submitter's history of files.
-- There is no volume check yet. The deleted month is confirmed directly
-  by `verify_broken.py`.
+- The monthly volume check runs in the report step but isn't yet part
+  of the intake tab or `verify_broken.py`.
 - Real intake would parse 837 files and reconcile against the
   submitter's control totals.
 - Faker draws ZIP codes uniformly, so two random people almost never
@@ -266,3 +324,6 @@ Ranking by claim count and by payment tells different stories:
   logic would use in place of the simulated version number.
 - Current claims use ICD-10-CM, which CCS doesn't cover. The same join
   would use HCUP's CCSR.
+- An 8B model still makes wording mistakes the number check can't see,
+  such as calling unmapped rows "failed checks". Human review is part
+  of the design, not an optional extra.

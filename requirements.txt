@@ -4,3 +4,4 @@ streamlit==1.68.0
 splink==5.0.0
 faker==40.69.0
 matplotlib==3.11.2
+requests==2.34.2
